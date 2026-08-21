@@ -60,6 +60,52 @@ export default function AiAssistant() {
     return "Olá! Sou a Vera, assistente da SEMPS Vera Cruz. Posso te orientar sobre agendamentos do CadÚnico, CRAS Mar Grande e Barra do Gil, Bolsa Família, cursos de capacitação e vagas de emprego. Como posso ajudar?";
   };
 
+  // Helper function to safely extract and parse JSON even if preceded by text or wrapped in markdown
+  const safeParseJSON = (rawText: string): { reply?: string; error?: string } | null => {
+    if (!rawText || typeof rawText !== 'string') return null;
+    const trimmed = rawText.trim();
+
+    // 1. Direct JSON parse
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'object' && parsed !== null) {
+        return parsed;
+      }
+    } catch {
+      // Continue to search for valid JSON block
+    }
+
+    // 2. Search for Markdown code blocks ```json { ... } ``` or ``` { ... } ```
+    const codeBlockMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+    if (codeBlockMatch && codeBlockMatch[1]) {
+      try {
+        const parsed = JSON.parse(codeBlockMatch[1].trim());
+        if (typeof parsed === 'object' && parsed !== null) {
+          return parsed;
+        }
+      } catch {
+        // Continue
+      }
+    }
+
+    // 3. Search for JSON object between outermost '{' and '}'
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const candidate = trimmed.substring(firstBrace, lastBrace + 1);
+      try {
+        const parsed = JSON.parse(candidate);
+        if (typeof parsed === 'object' && parsed !== null) {
+          return parsed;
+        }
+      } catch {
+        // Continue
+      }
+    }
+
+    return null;
+  };
+
   const handleSend = async (textToSend: string) => {
     if (!textToSend.trim()) return;
 
@@ -81,19 +127,26 @@ export default function AiAssistant() {
 
       const response = await fetch('/api/assistant/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
         body: JSON.stringify({ messages: history })
       });
 
       let replyText = "";
-      const contentType = response.headers.get("content-type") || "";
+      
+      // Read as raw text first to avoid 'Unexpected token' crashes
+      const rawText = await response.text().catch(() => "");
+      const parsedData = safeParseJSON(rawText);
 
-      if (contentType.includes("application/json")) {
-        const data = await response.json();
-        replyText = data.reply || (data.error ? getClientFallbackResponse(textToSend) : "");
+      if (parsedData && parsedData.reply) {
+        replyText = parsedData.reply;
+      } else if (parsedData && parsedData.error) {
+        console.warn("[Vera Assistant] Servidor retornou mensagem de erro:", parsedData.error);
+        replyText = getClientFallbackResponse(textToSend);
+      } else if (response.ok && rawText && !rawText.includes("<html") && !rawText.includes("<!DOCTYPE") && !rawText.startsWith("The page")) {
+        // In case the API returned a plain text response without JSON wrapping
+        replyText = rawText.trim();
       } else {
-        // Fallback gracefully if proxy returns HTML or plain text
-        console.warn("[Vera Assistant] Resposta não-JSON recebida, acionando base institucional local.");
+        console.warn("[Vera Assistant] Resposta recebida não é JSON válido, utilizando resposta institucional segura.");
         replyText = getClientFallbackResponse(textToSend);
       }
 
@@ -110,7 +163,7 @@ export default function AiAssistant() {
 
       setMessages((prev) => [...prev, replyMessage]);
     } catch (err: any) {
-      console.warn("[Vera Assistant] Conexão com assistente redirecionada para contingência:", err);
+      console.warn("[Vera Assistant] Erro na requisição do assistente:", err);
       const fallbackText = getClientFallbackResponse(textToSend);
       setMessages((prev) => [
         ...prev,
